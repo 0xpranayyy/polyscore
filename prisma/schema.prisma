@@ -1,0 +1,83 @@
+// PolyScore persistence layer — Postgres (Neon), same DB in dev and prod.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Latest computed profile for a wallet — the durable cache that survives
+/// restarts. `profileJson` holds the full WalletProfile so reads never need
+/// to recompute.
+model WalletScore {
+  address     String   @id
+  score       Int
+  grade       String
+  profileJson String
+  computedAt  DateTime
+  updatedAt   DateTime @updatedAt
+
+  @@index([score])
+}
+
+/// One row per (wallet, calendar month) — the durable reputation timeline.
+/// Written once per month per wallet the first time we observe it, so the
+/// history is a real record of what the score was, not a reconstruction.
+model ScoreHistory {
+  id      Int      @id @default(autoincrement())
+  address String
+  month   String // "2026-07"
+  score   Int
+  storedAt DateTime @default(now())
+
+  @@unique([address, month])
+  @@index([address])
+}
+
+/// A developer's API key. The raw key is only ever returned once at
+/// creation; only its hash is stored.
+model ApiKey {
+  id         String    @id @default(cuid())
+  keyHash    String    @unique
+  label      String
+  email      String
+  tier       String    @default("free") // free | pro
+  createdAt  DateTime  @default(now())
+  revokedAt  DateTime?
+  lastUsedAt DateTime?
+
+  @@index([email])
+}
+
+/// Request log for observability (the admin dashboard) — NOT used to enforce
+/// rate limits (counting rows here for that raced under concurrent bursts;
+/// see RateLimitWindow). Old rows are pruned periodically (see lib/ratelimit.ts).
+model RequestLog {
+  id         Int      @id @default(autoincrement())
+  path       String
+  method     String
+  status     Int
+  latencyMs  Int
+  apiKeyId   String?
+  identifier String // apiKeyId if present, else caller IP
+  createdAt  DateTime @default(now())
+
+  @@index([identifier, createdAt])
+  @@index([createdAt])
+}
+
+/// Fixed 60-second-bucket counter used to enforce rate limits. One row per
+/// (identifier, windowStart); incremented via an atomic upsert so concurrent
+/// requests can't race past the limit the way a "count rows then decide"
+/// check can. Trade-off vs. a true sliding window: a caller can burst up to
+/// ~2x the limit right at a window boundary — acceptable for this scale.
+model RateLimitWindow {
+  identifier  String
+  windowStart DateTime
+  count       Int      @default(0)
+
+  @@id([identifier, windowStart])
+}
